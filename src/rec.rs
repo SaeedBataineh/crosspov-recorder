@@ -165,7 +165,17 @@ impl Recorder {
         match req["op"].as_str().unwrap_or("") {
             "setup" => {
                 let p: Profile = serde_json::from_value(req["profile"].clone()).map_err(|e| e.to_string())?;
-                if self.profile.as_ref() != Some(&p) {
+                // Only the session recording turned on or off: leave the replay
+                // buffer (and what's in it) alone.
+                let only_session = self.profile.as_ref().is_some_and(|old| Profile { session_dir: p.session_dir.clone(), ..old.clone() } == p && old.session_dir != p.session_dir);
+                if only_session && !self.video_enc.is_null() {
+                    self.drop_session();
+                    if let Some(dir) = p.session_dir.clone() {
+                        self.make_session(&dir);
+                        self.start_session();
+                    }
+                    self.profile = Some(p);
+                } else if self.profile.as_ref() != Some(&p) {
                     self.profile = Some(p);
                     // New encoder settings: record again with them.
                     if let Some(cap) = self.capture.clone() {
@@ -243,17 +253,9 @@ impl Recorder {
     /// change without them).
     fn drop_outputs(&mut self) {
         self.stop_replay();
-        // SAFETY: stopping and releasing our own outputs and encoders.
+        self.drop_session();
+        // SAFETY: releasing our own outputs and encoders.
         unsafe {
-            if !self.session.is_null() {
-                (self.o.obs_output_stop)(self.session);
-                let until = Instant::now() + Duration::from_secs(5);
-                while (self.o.obs_output_active)(self.session) && Instant::now() < until {
-                    std::thread::sleep(Duration::from_millis(50));
-                }
-                (self.o.obs_output_release)(self.session);
-                self.session = std::ptr::null_mut();
-            }
             if !self.replay.is_null() {
                 (self.o.obs_output_release)(self.replay);
             }
@@ -495,33 +497,70 @@ impl Recorder {
                     }
                 }
                 (self.o.obs_data_release)(aac);
-                if let Some(dir) = &p.session_dir {
-                    let _ = std::fs::create_dir_all(dir);
-                    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis()).unwrap_or(0);
-                    let first = dir.join(format!("Session {now}.mkv"));
-                    let st = self.data(&json!({
-                        "path": first.to_string_lossy(), "directory": dir.to_string_lossy(), "format": "Session %CCYY-%MM-%DD %hh-%mm-%ss",
-                        "extension": "mkv", "allow_spaces": true, "split_file": true, "max_time_sec": 300, "max_size_mb": 0
-                    }));
-                    let session = (self.o.obs_output_create)(c("ffmpeg_muxer").as_ptr(), c("Session").as_ptr(), st, std::ptr::null_mut());
-                    (self.o.obs_data_release)(st);
-                    if session.is_null() {
-                        println!("recorder: couldn't make the session recording");
-                    } else {
-                        (self.o.obs_output_set_video_encoder)(session, video);
-                        for (i, a) in self.audio_encs.iter().enumerate() {
-                            (self.o.obs_output_set_audio_encoder)(session, *a, i);
-                        }
-                        self.session = session;
-                    }
-                }
                 (self.o.signal_handler_connect)((self.o.obs_output_get_signal_handler)(replay), c("saved").as_ptr(), on_saved, std::ptr::null_mut());
                 self.video_enc = video;
                 self.replay = replay;
+                if let Some(dir) = &p.session_dir {
+                    self.make_session(dir);
+                }
                 Ok(())
             }
         };
         made
+    }
+
+    /// The session recording into `dir` (5-minute pieces), on the encoders
+    /// the replay buffer uses.
+    fn make_session(&mut self, dir: &std::path::Path) {
+        let _ = std::fs::create_dir_all(dir);
+        let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis()).unwrap_or(0);
+        let first = dir.join(format!("Session {now}.mkv"));
+        let st = self.data(&json!({
+            "path": first.to_string_lossy(), "directory": dir.to_string_lossy(), "format": "Session %CCYY-%MM-%DD %hh-%mm-%ss",
+            "extension": "mkv", "allow_spaces": true, "split_file": true, "max_time_sec": 300, "max_size_mb": 0
+        }));
+        // SAFETY: a new output wired to our existing encoders.
+        unsafe {
+            let session = (self.o.obs_output_create)(c("ffmpeg_muxer").as_ptr(), c("Session").as_ptr(), st, std::ptr::null_mut());
+            (self.o.obs_data_release)(st);
+            if session.is_null() || self.video_enc.is_null() {
+                println!("recorder: couldn't make the session recording");
+                if !session.is_null() {
+                    (self.o.obs_output_release)(session);
+                }
+                return;
+            }
+            (self.o.obs_output_set_video_encoder)(session, self.video_enc);
+            for (i, a) in self.audio_encs.iter().enumerate() {
+                (self.o.obs_output_set_audio_encoder)(session, *a, i);
+            }
+            self.session = session;
+        }
+    }
+
+    /// Starts the session recording, if there is one (not being able to doesn't stop clips).
+    fn start_session(&mut self) {
+        // SAFETY: our session output.
+        if !self.session.is_null() && !unsafe { (self.o.obs_output_active)(self.session) } && !unsafe { (self.o.obs_output_start)(self.session) } {
+            println!("recorder: the session recording didn't start: {}", text(unsafe { (self.o.obs_output_get_last_error)(self.session) }));
+        }
+    }
+
+    /// Stops and releases the session recording.
+    fn drop_session(&mut self) {
+        if self.session.is_null() {
+            return;
+        }
+        // SAFETY: our session output.
+        unsafe {
+            (self.o.obs_output_stop)(self.session);
+            let until = Instant::now() + Duration::from_secs(5);
+            while (self.o.obs_output_active)(self.session) && Instant::now() < until {
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            (self.o.obs_output_release)(self.session);
+        }
+        self.session = std::ptr::null_mut();
     }
 
     /// Starts the replay buffer and waits until it really runs.
@@ -544,11 +583,7 @@ impl Recorder {
             }
             std::thread::sleep(Duration::from_millis(50));
         }
-        // The pieces recording, if wanted: not being able to doesn't stop clips.
-        // SAFETY: our session output.
-        if !self.session.is_null() && !unsafe { (self.o.obs_output_active)(self.session) } && !unsafe { (self.o.obs_output_start)(self.session) } {
-            println!("recorder: the session recording didn't start: {}", text(unsafe { (self.o.obs_output_get_last_error)(self.session) }));
-        }
+        self.start_session();
         Ok(())
     }
 
