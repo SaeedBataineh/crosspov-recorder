@@ -29,8 +29,10 @@ pub struct Profile {
     pub buffer_seconds: u32,
     /// "mp4" or "mkv".
     pub format: String,
-    /// The mic on its own track (track 2).
-    pub separate_tracks: bool,
+    /// Audio tracks' names, track 1 (everything) first: one AAC track
+    /// each. Names show in MKV files (OBS's muxer writes them as titles).
+    #[serde(default)]
+    pub tracks: Vec<String>,
     /// Where saved replays go.
     pub replay_dir: PathBuf,
     /// Also record everything into this folder, in 5-minute pieces (CrossPOV
@@ -38,7 +40,17 @@ pub struct Profile {
     /// them). Shares the encoders: no extra work for the graphics card.
     #[serde(default)]
     pub session_dir: Option<PathBuf>,
+    /// A lighter encoder preset (NVENC p2, no B-frames), for when the
+    /// encoder can't keep up, e.g. while Discord streams with it too.
+    #[serde(default)]
+    pub light: bool,
 }
+
+/// Past this many seconds behind, a saved replay would show the wrong
+/// moment: libobs stamps packets by frames encoded, so frames the encoder
+/// drops make the stamps fall behind the clock, and "save" waits for a
+/// packet stamped after the press.
+pub const MAX_LAG_S: f64 = 3.0;
 
 /// What to record (CrossPOV's `obs::Capture`).
 #[derive(Debug, Clone, PartialEq, Deserialize)]
@@ -55,11 +67,17 @@ pub struct Capture {
     pub fps: u32,
     pub game_audio: Option<f32>,
     pub desktop_audio: bool,
-    pub apps: Vec<(String, f32)>,
+    /// (.exe, volume, own track 2-6 or 0).
+    pub apps: Vec<(String, f32, u32)>,
     pub mic: Option<f32>,
     pub mic_device: String,
     pub denoise_mic: bool,
-    pub separate_tracks: bool,
+    /// Own tracks (2-6, 0 for none) of the game's or desktop's sound and
+    /// the mic. Everything is on track 1 too.
+    #[serde(default)]
+    pub game_track: u32,
+    #[serde(default)]
+    pub mic_track: u32,
 }
 
 /// Set by libobs (on its own thread) when a saved replay is written.
@@ -69,8 +87,28 @@ unsafe extern "C" fn on_saved(_data: *mut c_void, _cd: *mut CallData) {
     SAVED.store(true, Ordering::SeqCst);
 }
 
+/// A game's picture: OBS's Game Capture, with the game's window (Windows'
+/// own capture) in its place while Game Capture gets nothing.
+struct Picture {
+    /// The Game Capture source.
+    hook: Ptr,
+    /// Game Capture's window string, and the window's class.
+    window: String,
+    class: String,
+    /// When Game Capture last had the picture (or started trying).
+    last: Instant,
+    /// The window's own capture: (scene item, source).
+    backup: Option<(Ptr, Ptr)>,
+}
+
+/// Game Capture usually has a game within a few seconds (3 s of waiting for
+/// the game, then loading into it); after this long, the window is recorded.
+const HOOK_WAIT: Duration = Duration::from_secs(10);
+
 pub struct Recorder {
     o: Obs,
+    /// Rests libobs' graphics thread between frames (see pace.rs).
+    pacer: Option<crate::pace::Pacer>,
     scene: Ptr,
     /// Sources in the scene: (scene item, source).
     items: Vec<(Ptr, Ptr)>,
@@ -78,6 +116,8 @@ pub struct Recorder {
     filters: Vec<Ptr>,
     /// Whole screen: the game layer's scene item.
     game_item: Option<Ptr>,
+    /// Game only: the game's picture, watched by `check_picture`.
+    picture: Option<Picture>,
     video_enc: Ptr,
     audio_encs: Vec<Ptr>,
     replay: Ptr,
@@ -85,6 +125,18 @@ pub struct Recorder {
     session: Ptr,
     profile: Option<Profile>,
     capture: Option<Capture>,
+    /// Frames rendered when the replay buffer started (see `lag_sec`).
+    render_base: u32,
+    /// Frames rendered when the session recording started (see `session_lag_sec`).
+    session_base: u32,
+    /// Where the session recording writes, its first piece, and when (ms
+    /// since 1970) that piece was named.
+    session_dir: Option<std::path::PathBuf>,
+    session_first: Option<std::path::PathBuf>,
+    session_named_ms: u64,
+    /// Seconds from starting the session recording to its first frame (it
+    /// joins the running encoder at its next keyframe): the least seen.
+    session_skip: Option<f64>,
 }
 
 fn c(s: &str) -> CString {
@@ -119,9 +171,13 @@ pub fn pick_item(items: &[(String, String)], wanted: &str) -> Option<String> {
         .filter(|v| !v.is_empty() && v != "default")
 }
 
-/// Track mask: track 1 is bit 0.
-fn tracks(one: bool, two: bool) -> u32 {
-    u32::from(one) | (u32::from(two) << 1)
+/// OBS mixes at most this many audio tracks.
+pub const MAX_TRACKS: u32 = 6;
+
+/// Mixer mask for a source: track 1 (everything), plus its own track
+/// (2-6; anything else: none). Track 1 is bit 0.
+pub fn mask(own: u32) -> u32 {
+    1 | if (2..=MAX_TRACKS).contains(&own) { 1 << (own - 1) } else { 0 }
 }
 
 impl Recorder {
@@ -140,17 +196,25 @@ impl Recorder {
                 return Err("libobs couldn't set up sound".into());
             }
             let mut me = Recorder {
+                pacer: crate::pace::Pacer::start(&o),
                 o,
                 scene: std::ptr::null_mut(),
                 items: Vec::new(),
                 filters: Vec::new(),
                 game_item: None,
+                picture: None,
                 video_enc: std::ptr::null_mut(),
                 audio_encs: Vec::new(),
                 replay: std::ptr::null_mut(),
                 session: std::ptr::null_mut(),
                 profile: None,
                 capture: None,
+                render_base: 0,
+                session_base: 0,
+                session_dir: None,
+                session_first: None,
+                session_named_ms: 0,
+                session_skip: None,
             };
             me.reset_video(320, 180, 320, 180, 5)?;
             (me.o.obs_load_all_modules)();
@@ -190,9 +254,17 @@ impl Recorder {
                 self.apply(cap, req["title"].as_str().unwrap_or(""))?;
                 Ok(json!({}))
             }
-            "save" => self.save().map(|p| json!({ "path": p })),
+            "save" => {
+                // How far behind the encoder is: the replay ends that long before now.
+                let lag = self.lag_sec();
+                self.save().map(|p| json!({ "path": p, "lag_sec": lag }))
+            }
             "stats" => Ok(json!({ "text": self.stats() })),
-            "running" => Ok(json!({ "running": self.running() })),
+            "running" => {
+                self.measure_session_start();
+                self.check_picture();
+                Ok(json!({ "running": self.running(), "lag_sec": self.lag_sec(), "session_lag_sec": self.session_lag_sec() }))
+            }
             "restart_buffer" => self.start_replay().map(|_| json!({})),
             "show_game" => {
                 if let Some(item) = self.game_item {
@@ -228,7 +300,15 @@ impl Recorder {
             scale_type: lo::OBS_SCALE_BICUBIC,
         };
         // SAFETY: a filled-in obs_video_info; nothing is recording.
-        let r = unsafe { (self.o.obs_reset_video)(&mut vi) };
+        let mut r = lo::OBS_VIDEO_SUCCESS;
+        let mut reset = || {
+            r = unsafe { (self.o.obs_reset_video)(&mut vi) };
+            r == lo::OBS_VIDEO_SUCCESS
+        };
+        match &self.pacer {
+            Some(p) => p.around_reset(reset),
+            None => reset(),
+        };
         if r == lo::OBS_VIDEO_SUCCESS {
             Ok(())
         } else {
@@ -282,6 +362,60 @@ impl Recorder {
             }
         }
         self.game_item = None;
+        self.picture = None;
+    }
+
+    /// Fits a scene item into the whole picture, keeping its shape.
+    fn fill(&self, item: Ptr, size: (u32, u32)) {
+        let bounds = lo::Vec2 { x: size.0 as f32, y: size.1 as f32 };
+        // SAFETY: our scene item.
+        unsafe {
+            (self.o.obs_sceneitem_set_alignment)(item, lo::OBS_ALIGN_TOP_LEFT);
+            (self.o.obs_sceneitem_set_pos)(item, &lo::Vec2 { x: 0.0, y: 0.0 });
+            (self.o.obs_sceneitem_set_bounds_type)(item, lo::OBS_BOUNDS_SCALE_INNER);
+            (self.o.obs_sceneitem_set_bounds_alignment)(item, lo::OBS_ALIGN_CENTER);
+            (self.o.obs_sceneitem_set_bounds)(item, &bounds);
+        }
+    }
+
+    /// Every few seconds: is Game Capture getting the game's picture? If not
+    /// for a while, helps it try again and records the game's window instead,
+    /// until it does.
+    fn check_picture(&mut self) {
+        let Some(mut p) = self.picture.take() else { return };
+        // SAFETY: our Game Capture source (0 wide while it has no picture).
+        if unsafe { (self.o.obs_source_get_width)(p.hook) } > 0 {
+            p.last = Instant::now();
+            if let Some((item, src)) = p.backup.take() {
+                println!("recorder: Game Capture has the game now");
+                self.items.retain(|(i, _)| *i != item);
+                // SAFETY: our scene item and our reference to its source.
+                unsafe {
+                    (self.o.obs_sceneitem_remove)(item);
+                    (self.o.obs_source_release)(src);
+                }
+            }
+        } else if p.last.elapsed() >= HOOK_WAIT {
+            crate::hook::clear_stop(&p.class);
+            if p.backup.is_none() {
+                // Windows 10's window capture (method 2), without the title bar.
+                let settings = json!({ "window": p.window.as_str(), "priority": 2, "method": 2, "cursor": false, "client_area": true });
+                match self.add("window_capture", "Game window", settings) {
+                    Ok((item, src)) => {
+                        println!("recorder: Game Capture gets no picture; recording the game's window");
+                        if let Some(cap) = &self.capture {
+                            self.fill(item, cap.size);
+                        }
+                        p.backup = Some((item, src));
+                    }
+                    Err(e) => {
+                        println!("recorder: {e}");
+                        p.last = Instant::now();
+                    }
+                }
+            }
+        }
+        self.picture = Some(p);
     }
 
     /// Settings from JSON (strings, whole numbers, true/false).
@@ -362,6 +496,8 @@ impl Recorder {
         self.drop_outputs();
         self.drop_sources();
         self.capture = None;
+        // The old replay buffer (up to hundreds of MB) is free now.
+        give_back_memory();
         let Some(cap) = capture else {
             // Nothing to record: a tiny slow canvas costs next to nothing.
             return self.reset_video(320, 180, 320, 180, 5);
@@ -377,7 +513,8 @@ impl Recorder {
         };
         let game = match &cap.source {
             Source::Game { exe, class } => {
-                self.add("game_capture", "Game", game_capture(exe, class))?;
+                let (_, hook) = self.add("game_capture", "Game", game_capture(exe, class))?;
+                self.picture = Some(Picture { hook, window: window_spec(title, class, exe), class: class.clone(), last: Instant::now(), backup: None });
                 Some((exe.clone(), class.clone()))
             }
             Source::Screen { origin, game } => {
@@ -392,35 +529,30 @@ impl Recorder {
                 // to the monitor, past what screen capture sees.
                 if let Some((exe, class)) = game {
                     let (item, _) = self.add("game_capture", "Game", game_capture(exe, class))?;
-                    let bounds = lo::Vec2 { x: cap.size.0 as f32, y: cap.size.1 as f32 };
-                    // SAFETY: our scene item.
-                    unsafe {
-                        (self.o.obs_sceneitem_set_alignment)(item, lo::OBS_ALIGN_TOP_LEFT);
-                        (self.o.obs_sceneitem_set_pos)(item, &lo::Vec2 { x: 0.0, y: 0.0 });
-                        (self.o.obs_sceneitem_set_bounds_type)(item, lo::OBS_BOUNDS_SCALE_INNER);
-                        (self.o.obs_sceneitem_set_bounds_alignment)(item, lo::OBS_ALIGN_CENTER);
-                        (self.o.obs_sceneitem_set_bounds)(item, &bounds);
-                    }
+                    self.fill(item, cap.size);
                     self.game_item = Some(item);
                 }
                 game.clone()
             }
         };
 
-        // Track 1: everything, or all but the mic (on track 2).
+        // Track 1: everything, mic included: it's the one players, phones,
+        // Discord and browsers play. Each source is also on its own track
+        // (2-6) so video editors can mix them separately.
+        let rest = mask(cap.game_track);
         if let Some(vol) = cap.game_audio {
             if cap.desktop_audio {
                 let (_, s) = self.add("wasapi_output_capture", "Desktop sound", json!({ "device_id": "default" }))?;
-                self.sound(s, vol, tracks(true, false));
+                self.sound(s, vol, rest);
             } else if let Some((exe, class)) = &game {
                 let (_, s) = self.add("wasapi_process_output_capture", "Game sound", json!({ "window": window_spec(title, class, exe), "priority": 2 }))?;
-                self.sound(s, vol, tracks(true, false));
+                self.sound(s, vol, rest);
             }
         }
         if !cap.desktop_audio {
-            for (i, (exe, vol)) in cap.apps.iter().enumerate() {
+            for (i, (exe, vol, own)) in cap.apps.iter().enumerate() {
                 if let Ok((_, s)) = self.add("wasapi_process_output_capture", &format!("App sound {}", i + 1), json!({ "window": window_spec("", "", exe), "priority": 2 })) {
-                    self.sound(s, *vol, tracks(true, false));
+                    self.sound(s, *vol, mask(*own));
                 }
             }
         }
@@ -435,7 +567,7 @@ impl Recorder {
                     None => println!("recorder: mic \"{wanted}\" isn't connected; using the default mic"),
                 }
             }
-            self.sound(mic, vol, tracks(!cap.separate_tracks, cap.separate_tracks));
+            self.sound(mic, vol, mask(cap.mic_track));
             if cap.denoise_mic {
                 let d = self.data(&json!({ "method": "rnnoise" }));
                 // SAFETY: a new filter on our mic source.
@@ -456,12 +588,38 @@ impl Recorder {
         Ok(())
     }
 
+    /// The most B-frames `encoder` takes on this graphics card: NVENC's own
+    /// default says (2, or 0 where the card has none, like H.265 on a
+    /// GTX 10-series, which fails to start with any). Others: 2, as always.
+    fn max_bframes(&self, encoder: &str) -> i64 {
+        if !encoder.starts_with("obs_nvenc") {
+            return 2;
+        }
+        // SAFETY: OBS's defaults for a registered encoder id, released here.
+        unsafe {
+            let d = (self.o.obs_encoder_defaults)(c(encoder).as_ptr());
+            if d.is_null() {
+                return 2;
+            }
+            let bf = (self.o.obs_data_get_int)(d, c("bf").as_ptr());
+            (self.o.obs_data_release)(d);
+            bf
+        }
+    }
+
     /// The video encoder, AAC for each track, and the replay buffer.
     fn make_outputs(&mut self) -> Result<(), String> {
         let p = self.profile.clone().ok_or("no encoder settings yet")?;
+        let bf = if p.light { 0 } else { 2.min(self.max_bframes(&p.encoder)) };
         let enc = self.data(&json!({
             "rate_control": "VBR", "bitrate": p.kbps, "max_bitrate": p.kbps * 3 / 2, "keyint_sec": 2,
-            "preset2": "p5", "tune": "hq", "multipass": "disabled", "bf": 2
+            // p4: close to p5's picture at these bitrates, with room left on
+            // the encoder for another app (a Discord stream) before it falls behind.
+            // OBS 31+'s NVENC reads "preset" ("preset2" was the old name, and
+            // left it on its default p5) and turns lookahead on by default,
+            // which costs the encoder more at high frame rates.
+            "preset": if p.light { "p2" } else { "p4" }, "tune": "hq", "multipass": "disabled", "bf": bf,
+            "lookahead": false
         }));
         let aac = self.data(&json!({ "bitrate": 160 }));
         let rb = self.data(&json!({
@@ -487,9 +645,11 @@ impl Recorder {
             } else {
                 (self.o.obs_encoder_set_video)(video, (self.o.obs_get_video)());
                 (self.o.obs_output_set_video_encoder)(replay, video);
-                let n = if p.separate_tracks { 2 } else { 1 };
+                let n = p.tracks.len().clamp(1, MAX_TRACKS as usize);
                 for i in 0..n {
-                    let a = (self.o.obs_audio_encoder_create)(c("ffmpeg_aac").as_ptr(), c(&format!("Track {}", i + 1)).as_ptr(), aac, i, std::ptr::null_mut());
+                    // The encoder's name becomes the track's name in the file.
+                    let name = p.tracks.get(i).filter(|t| !t.is_empty()).cloned().unwrap_or_else(|| format!("Track {}", i + 1));
+                    let a = (self.o.obs_audio_encoder_create)(c("ffmpeg_aac").as_ptr(), c(&name).as_ptr(), aac, i, std::ptr::null_mut());
                     if !a.is_null() {
                         (self.o.obs_encoder_set_audio)(a, (self.o.obs_get_audio)());
                         (self.o.obs_output_set_audio_encoder)(replay, a, i);
@@ -513,8 +673,12 @@ impl Recorder {
     /// the replay buffer uses.
     fn make_session(&mut self, dir: &std::path::Path) {
         let _ = std::fs::create_dir_all(dir);
-        let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis()).unwrap_or(0);
+        let now = now_ms();
         let first = dir.join(format!("Session {now}.mkv"));
+        self.session_dir = Some(dir.to_path_buf());
+        self.session_first = Some(first.clone());
+        self.session_named_ms = now;
+        self.session_skip = None;
         let st = self.data(&json!({
             "path": first.to_string_lossy(), "directory": dir.to_string_lossy(), "format": "Session %CCYY-%MM-%DD %hh-%mm-%ss",
             "extension": "mkv", "allow_spaces": true, "split_file": true, "max_time_sec": 300, "max_size_mb": 0
@@ -541,8 +705,56 @@ impl Recorder {
     /// Starts the session recording, if there is one (not being able to doesn't stop clips).
     fn start_session(&mut self) {
         // SAFETY: our session output.
-        if !self.session.is_null() && !unsafe { (self.o.obs_output_active)(self.session) } && !unsafe { (self.o.obs_output_start)(self.session) } {
+        if self.session.is_null() || unsafe { (self.o.obs_output_active)(self.session) } {
+            return;
+        }
+        // Its first piece is named for when it starts (the app places the
+        // match's moments by it): made a while ago (before the replay buffer
+        // started), make it afresh with the name of now.
+        if now_ms().saturating_sub(self.session_named_ms) > 250 {
+            if let Some(dir) = self.session_dir.clone() {
+                self.drop_session();
+                self.make_session(&dir);
+                if self.session.is_null() {
+                    return;
+                }
+            }
+        }
+        // SAFETY: a plain counter.
+        self.session_base = unsafe { (self.o.obs_get_total_frames)() };
+        if !unsafe { (self.o.obs_output_start)(self.session) } {
             println!("recorder: the session recording didn't start: {}", text(unsafe { (self.o.obs_output_get_last_error)(self.session) }));
+        }
+    }
+
+    /// Writes when the session recording's first frame really was, beside its
+    /// first piece ("Session <ms>.mkv.start"): frames rendered since it
+    /// started that it never got are the ones before the encoder's next
+    /// keyframe (up to 2 s). Measured over its first two minutes, keeping the
+    /// least (encoding lag only adds to it).
+    fn measure_session_start(&mut self) {
+        let fps = self.capture.as_ref().map_or(0, |c| c.fps);
+        // SAFETY: our session output.
+        if self.session.is_null() || fps == 0 || !unsafe { (self.o.obs_output_active)(self.session) } {
+            return;
+        }
+        if now_ms().saturating_sub(self.session_named_ms) > 120_000 {
+            return;
+        }
+        // SAFETY: plain counters.
+        let (rendered, written) = unsafe { ((self.o.obs_get_total_frames)().wrapping_sub(self.session_base), (self.o.obs_output_get_total_frames)(self.session).max(0) as u32) };
+        if written == 0 {
+            return;
+        }
+        let skip = lag_from(rendered, written, fps).min(5.0);
+        if self.session_skip.is_some_and(|s| s <= skip + 0.004) {
+            return;
+        }
+        self.session_skip = Some(skip);
+        if let Some(first) = &self.session_first {
+            let mut note = first.as_os_str().to_owned();
+            note.push(".start");
+            let _ = std::fs::write(std::path::PathBuf::from(note), format!("{}", self.session_named_ms + (skip * 1000.0) as u64));
         }
     }
 
@@ -583,6 +795,8 @@ impl Recorder {
             }
             std::thread::sleep(Duration::from_millis(50));
         }
+        // SAFETY: a plain counter.
+        self.render_base = unsafe { (self.o.obs_get_total_frames)() };
         self.start_session();
         Ok(())
     }
@@ -591,6 +805,10 @@ impl Recorder {
     fn save(&mut self) -> Result<String, String> {
         if !self.running() {
             return Err("not recording right now".into());
+        }
+        let lag = self.lag_sec();
+        if lag > MAX_LAG_S {
+            return Err(format!("the encoder is {lag:.0} s behind"));
         }
         SAVED.store(false, Ordering::SeqCst);
         let mut buf = [0u8; 64];
@@ -626,7 +844,32 @@ impl Recorder {
         }
     }
 
-    /// "fps=143.9 render skipped 3/9000 encode skipped 0/9000".
+    /// How many seconds of frames, since the replay buffer started, the
+    /// encoder never got to (it couldn't keep up). 0 when not recording.
+    fn lag_sec(&self) -> f64 {
+        let fps = self.capture.as_ref().map_or(0, |c| c.fps);
+        if !self.running() || fps == 0 {
+            return 0.0;
+        }
+        // SAFETY: plain counters.
+        let (rendered, encoded) = unsafe { ((self.o.obs_get_total_frames)().wrapping_sub(self.render_base), (self.o.obs_output_get_total_frames)(self.replay).max(0) as u32) };
+        lag_from(rendered, encoded, fps)
+    }
+
+    /// The same for the session recording: seconds of frames rendered since
+    /// it started that it hasn't been handed yet (it can fall many minutes
+    /// behind while the replay buffer keeps up). 0 when it isn't running.
+    fn session_lag_sec(&self) -> f64 {
+        let fps = self.capture.as_ref().map_or(0, |c| c.fps);
+        // SAFETY: our session output and plain counters.
+        if self.session.is_null() || fps == 0 || !unsafe { (self.o.obs_output_active)(self.session) } {
+            return 0.0;
+        }
+        let (rendered, written) = unsafe { ((self.o.obs_get_total_frames)().wrapping_sub(self.session_base), (self.o.obs_output_get_total_frames)(self.session).max(0) as u32) };
+        lag_from(rendered, written, fps)
+    }
+
+    /// "fps=143.9 render skipped 3/9000 encode skipped 0/9000 behind 0.2 s".
     fn stats(&self) -> String {
         // SAFETY: plain counters.
         unsafe {
@@ -636,10 +879,13 @@ impl Recorder {
                 ((self.o.obs_output_get_frames_dropped)(self.replay), (self.o.obs_output_get_total_frames)(self.replay))
             };
             format!(
-                "fps={:.1} render skipped {}/{} encode skipped {dropped}/{total}",
+                "fps={:.1} render skipped {}/{} encode skipped {dropped}/{total} behind {:.1} s (auto-clip recording {:.0} s){}",
                 (self.o.obs_get_active_fps)(),
                 (self.o.obs_get_lagged_frames)(),
-                (self.o.obs_get_total_frames)()
+                (self.o.obs_get_total_frames)(),
+                self.lag_sec(),
+                self.session_lag_sec(),
+                if self.profile.as_ref().is_some_and(|p| p.light) { " (light preset)" } else { "" }
             )
         }
     }
@@ -648,6 +894,9 @@ impl Recorder {
     pub fn stop(&mut self) {
         self.drop_outputs();
         self.drop_sources();
+        if let Some(p) = &self.pacer {
+            p.stop();
+        }
         // SAFETY: nothing of ours is left in libobs.
         unsafe {
             (self.o.obs_set_output_source)(0, std::ptr::null_mut());
@@ -659,9 +908,53 @@ impl Recorder {
     }
 }
 
+/// Returns memory Windows' heap keeps cached after big frees to the PC.
+#[cfg(windows)]
+fn give_back_memory() {
+    #[repr(C)]
+    struct OptimizeResources {
+        version: u32,
+        flags: u32,
+    }
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn HeapSetInformation(heap: *mut c_void, class: i32, info: *const c_void, len: usize) -> i32;
+    }
+    /// `HeapOptimizeResources`; a null heap means every heap of the process.
+    const HEAP_OPTIMIZE_RESOURCES: i32 = 3;
+    let info = OptimizeResources { version: 1, flags: 0 };
+    // SAFETY: the documented call, with its structure and that structure's size.
+    unsafe { HeapSetInformation(std::ptr::null_mut(), HEAP_OPTIMIZE_RESOURCES, &info as *const _ as *const c_void, std::mem::size_of::<OptimizeResources>()) };
+}
+
+#[cfg(not(windows))]
+fn give_back_memory() {}
+
+/// Now, in ms since 1970.
+fn now_ms() -> u64 {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis() as u64).unwrap_or(0)
+}
+
+/// Seconds of frames rendered but never encoded.
+pub fn lag_from(rendered: u32, encoded: u32, fps: u32) -> f64 {
+    if fps == 0 {
+        return 0.0;
+    }
+    f64::from(rendered.saturating_sub(encoded)) / f64::from(fps)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn lag_counts_frames_never_encoded() {
+        // The real case: 370 s at 120 fps with 63 s of frames never encoded.
+        assert!((lag_from(44_436, 36_854, 120) - 63.2).abs() < 0.1);
+        assert_eq!(lag_from(1000, 1000, 120), 0.0);
+        assert_eq!(lag_from(1000, 1200, 120), 0.0);
+        assert_eq!(lag_from(1000, 0, 0), 0.0);
+    }
 
     #[test]
     fn picks_the_mic_by_name() {
@@ -686,11 +979,20 @@ mod tests {
         let v = json!({
             "source": { "Screen": { "origin": [0, 0], "game": ["VALORANT-Win64-Shipping.exe", "UnrealWindow"] } },
             "size": [1920, 1080], "out_size": [1920, 1080], "fps": 144, "game_audio": 1.0, "desktop_audio": false,
-            "apps": [["Discord.exe", 0.5]], "mic": null, "mic_device": "default", "denoise_mic": false, "separate_tracks": false
+            "apps": [["Discord.exe", 0.5, 3]], "mic": null, "mic_device": "default", "denoise_mic": false, "game_track": 2, "mic_track": 0
         });
         let cap: Capture = serde_json::from_value(v).unwrap();
         assert_eq!(cap.source, Source::Screen { origin: (0, 0), game: Some(("VALORANT-Win64-Shipping.exe".into(), "UnrealWindow".into())) });
-        assert_eq!(cap.apps, vec![("Discord.exe".to_string(), 0.5)]);
+        assert_eq!(cap.apps, vec![("Discord.exe".to_string(), 0.5, 3)]);
+        assert_eq!((cap.game_track, cap.mic_track), (2, 0));
+    }
+
+    #[test]
+    fn each_source_is_on_track_1_and_its_own() {
+        assert_eq!(mask(0), 0b1);
+        assert_eq!(mask(2), 0b11);
+        assert_eq!(mask(6), 0b100001);
+        assert_eq!(mask(7), 0b1, "no 7th track");
     }
 
     #[test]

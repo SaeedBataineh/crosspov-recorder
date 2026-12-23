@@ -87,6 +87,10 @@ impl CallData {
     }
 }
 
+/// `obs_task_t`, and `enum obs_task_type`: OBS_TASK_GRAPHICS = 1.
+pub type Task = unsafe extern "C" fn(param: *mut c_void);
+pub const OBS_TASK_GRAPHICS: i32 = 1;
+
 pub type SignalCallback = unsafe extern "C" fn(data: *mut c_void, cd: *mut CallData);
 
 macro_rules! api {
@@ -133,6 +137,10 @@ api! {
     obs_get_active_fps: fn() -> f64;
     obs_get_lagged_frames: fn() -> u32;
     obs_get_total_frames: fn() -> u32;
+    obs_get_video_frame_time: fn() -> u64;
+    obs_get_frame_interval_ns: fn() -> u64;
+    os_gettime_ns: fn() -> u64;
+    obs_queue_task: fn(i32, Task, *mut c_void, bool);
 
     obs_scene_create: fn(*const c_char) -> Ptr;
     obs_scene_get_source: fn(Ptr) -> Ptr;
@@ -147,6 +155,7 @@ api! {
 
     obs_source_create: fn(*const c_char, *const c_char, Ptr, Ptr) -> Ptr;
     obs_source_release: fn(Ptr);
+    obs_source_get_width: fn(Ptr) -> u32;
     obs_source_update: fn(Ptr, Ptr);
     obs_source_set_volume: fn(Ptr, f32);
     obs_source_set_audio_mixers: fn(Ptr, u32);
@@ -163,7 +172,9 @@ api! {
     obs_data_set_string: fn(Ptr, *const c_char, *const c_char);
     obs_data_set_int: fn(Ptr, *const c_char, i64);
     obs_data_set_bool: fn(Ptr, *const c_char, bool);
+    obs_data_get_int: fn(Ptr, *const c_char) -> i64;
 
+    obs_encoder_defaults: fn(*const c_char) -> Ptr;
     obs_video_encoder_create: fn(*const c_char, *const c_char, Ptr, Ptr) -> Ptr;
     obs_audio_encoder_create: fn(*const c_char, *const c_char, Ptr, usize, Ptr) -> Ptr;
     obs_encoder_set_video: fn(Ptr, Ptr);
